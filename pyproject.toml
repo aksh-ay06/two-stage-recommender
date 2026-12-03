@@ -16,4 +16,5 @@ ignore = ["E731"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # import recsys/ and serving/ from the repo root under plain `pytest`
 filterwarnings = ["ignore::DeprecationWarning"]
