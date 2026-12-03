@@ -1,0 +1,44 @@
+{
+  "setup": "local: uvicorn, 2 workers, load generator on the same 4-core laptop",
+  "machine": "Windows AMD64, Intel64 Family 6 Model 142 Stepping 12, GenuineIntel",
+  "model_run": "last_k_minr1_seed44",
+  "duration_s": 40,
+  "results": [
+    {
+      "concurrency": 1,
+      "requests": 3687,
+      "failures": 0,
+      "rps": 95.33781237286064,
+      "p50_ms": 9.0,
+      "p95_ms": 14.0,
+      "p99_ms": 18.0
+    },
+    {
+      "concurrency": 4,
+      "requests": 6327,
+      "failures": 0,
+      "rps": 161.32940064661102,
+      "p50_ms": 23.0,
+      "p95_ms": 31.0,
+      "p99_ms": 37.0
+    },
+    {
+      "concurrency": 16,
+      "requests": 4000,
+      "failures": 0,
+      "rps": 102.10384649699523,
+      "p50_ms": 100.0,
+      "p95_ms": 130.0,
+      "p99_ms": 170.0
+    },
+    {
+      "concurrency": 32,
+      "requests": 5750,
+      "failures": 0,
+      "rps": 146.24239526292783,
+      "p50_ms": 180.0,
+      "p95_ms": 330.0,
+      "p99_ms": 470.0
+    }
+  ]
+}

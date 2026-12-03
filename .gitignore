@@ -3,3 +3,9 @@ data/
 __pycache__/
 cache/
 results/runs/*/per_user.pkl
+artifacts/
+artifacts-test/
+.ruff_cache/
+.terraform/
+*.tfstate*
+terraform.tfvars

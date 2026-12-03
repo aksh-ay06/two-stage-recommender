@@ -1,0 +1,7 @@
+-r requirements-serving.txt
+faiss-cpu==1.16.0
+matplotlib==3.11.2
+pytest==9.2.0
+httpx==0.29.0
+locust==2.48.0
+ruff==0.17.6

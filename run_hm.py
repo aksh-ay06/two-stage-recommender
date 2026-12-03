@@ -32,8 +32,17 @@ import pandas as pd
 import torch
 
 from recsys.hm_data import load_hm, make_stage
-from recsys.hm_features import (CATEGORICAL, OTHER_SOURCE_FEATURES, TWO_TOWER_FEATURES, EASE, HMStore, candidates,
-                                fill, label, transform)
+from recsys.hm_features import (
+    CATEGORICAL,
+    EASE,
+    OTHER_SOURCE_FEATURES,
+    TWO_TOWER_FEATURES,
+    HMStore,
+    candidates,
+    fill,
+    label,
+    transform,
+)
 from recsys.hm_model import HMTwoTower, item_vectors, user_vectors
 from recsys.metrics import evaluate, paired_bootstrap
 from recsys.ranker import rerank, split_ranker_users, train_ranker
