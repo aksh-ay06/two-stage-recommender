@@ -14,8 +14,9 @@ repeated on **H&M** (31.8M purchases, 1.37M customers, 105k articles; see
    baselines, on 3 protocols, with 3 seeds and paired-bootstrap confidence intervals. Every
    modelling decision is made on validation, never on test, including the choice of
    candidate pool.
-4. **Serving:** a FastAPI service with a Feast online feature store, containerized and load
-   tested. Served on all 6,040 test users it reproduces the offline NDCG@10 exactly (0.1608);
+4. **Serving (the MovieLens-1M model; H&M is offline only, see [Limits](#limits-and-scaling)):**
+   a FastAPI service with a Feast online feature store, containerized, load tested and
+   fault-injection tested. Served on all 6,040 test users it reproduces the offline NDCG@10 exactly (0.1608);
    p50 9 ms, p99 18 ms per request over HTTP. FAISS HNSW is benchmarked against brute force up
    to 1M items. See [Serving](#serving).
 5. **Online plan:** an A/B test design in [`AB_TEST_PLAN.md`](AB_TEST_PLAN.md).
@@ -141,7 +142,8 @@ grid, not at its edge.
                  3. retrieval             two-tower top-200 ∪ EASE top-200, seen items masked
                  4. pair features         the training-time FeatureStore.transform, unchanged
                  5. rank                  LightGBM LambdaRank → top n
-               unknown user ──► popularity fallback
+               unknown user ──► popularity fallback (cold start)
+               store down / slow / bad row ──► popularity fallback, with a reason
 ```
 
 **No training/serving skew, by construction and by test.** Feature values are computed once, by
@@ -172,12 +174,45 @@ one connection per client, and FastAPI runs sync endpoints on a thread pool, so 
 requests failed with `sqlite3.InterfaceError`. The service now keeps one Feast client per thread,
 and `test_concurrent_requests_do_not_share_feast_connections` fails without that fix.
 
+**Failure handling.** A recommendation row should never be what breaks a page, so
+`/recommend` always returns a list and says where it came from: `two-stage`, `popular` (cold
+start) or `fallback` with a `fallback_reason`. Each fault below is a test in
+`tests/test_serving.py`:
+
+| Fault | Behaviour |
+|---|---|
+| Online store raises (Redis down, dropped table) | fallback, `feature_store_error` |
+| Online store slower than `FEATURE_TIMEOUT_MS` (100 ms) | fallback, `feature_timeout`, in about 100 ms |
+| No row for a known user (store emptied) | fallback, `missing_features` (not mistaken for a cold start) |
+| Row fails validation (item id out of range, NaN or missing values) | fallback, `invalid_features` |
+| Row written by a different build | fallback, `stale_features` |
+| Ranker raises | fallback, `ranking_error`, logged with the traceback |
+| Empty online store, or item features from another build, at startup | refuses to start |
+| Ranker expects features the transform doesn't produce | refuses to start (a full request runs before traffic) |
+
+Feature reads run on their own small thread pool with a deadline, so a hung store costs each
+request at most 100 ms and ties up at most 8 threads, not the API's. Fallbacks are counted
+by reason (`recommend_fallbacks_total`) and responses by status (`http_responses_total`), so a
+degraded service shows up on a dashboard instead of looking healthy. `/healthz` is liveness and
+never touches the store, since restarting an instance doesn't fix a store outage; `/readyz`
+reads a real row through the same deadline and validation, and is what the Cloud Run startup
+probe and CI wait on.
+
+**Model and features can't drift apart.** Every artifact build gets a `build_id`, written into
+`meta.json` next to the model and into every feature row. The service refuses to start if the
+item features come from another build, and falls back per request if a user row does. That
+covers the Redis setup, where the model ships in the image but the features are loaded by a
+separate `materialize` job. The build itself is atomic: everything is written to a temporary
+directory, `meta.json` last, and swapped in only when complete, so a failed build leaves the
+previous artifacts untouched.
+
 **What's where**
 - `serving/build_artifacts.py`: offline batch job; `--synthetic` builds a tiny model with the
   same layout for tests and CI.
 - `serving/features_repo.py`: Feast entities and feature views.
 - `serving/recommender.py`, `serving/app.py`: online path and HTTP API (`/recommend`,
-  `/healthz`, Prometheus `/metrics` with per-stage latency histograms).
+  `/healthz`, `/readyz`, Prometheus `/metrics` with per-stage latency, fallbacks by reason
+  and responses by status).
 - `Dockerfile`, `docker-compose.yml`: API image; compose adds Redis as the online store and a
   one-shot materialize job.
 - `.github/workflows/ci.yml`: lint and tests, then builds the image with synthetic artifacts
@@ -208,7 +243,7 @@ terraform apply
 python -m venv .venv
 .venv/Scripts/pip install -r requirements.txt   # .venv/bin on macOS/Linux; torch CPU wheel: --index-url https://download.pytorch.org/whl/cpu
 
-.venv/Scripts/python -m pytest tests                          # 22 tests (5 for serving), about 1 min
+.venv/Scripts/python -m pytest tests                          # 34 tests (17 for serving), about 1 min
 .venv/Scripts/python run_pipeline.py                          # leave-last-5, seed 42 (about 15-20 min on CPU)
 .venv/Scripts/python run_pipeline.py --seed 43                # more seeds
 .venv/Scripts/python run_pipeline.py --protocol global        # global time split
@@ -260,6 +295,26 @@ tests/                  unit tests (metrics, split leakage, history gathering, b
 RESULTS.md              full results, ablations, caveats
 AB_TEST_PLAN.md         online experiment design
 ```
+
+## Limits and scaling
+
+What the served system is, and isn't, so the numbers above aren't read as more than they are:
+
+- **The served model is MovieLens-1M** (3.7k items). The H&M results are offline only. The
+  serving code would not take H&M as is: EASE's item-item matrix is dense, n² float32, which is
+  55 MB at 3.7k items but about 44 GB at H&M's 105k, and each uvicorn worker loads its own copy.
+  At that size EASE needs a sparsified B or its candidates precomputed offline, and retrieval
+  needs an ANN index (benchmarked above, not wired in).
+- **Features are as fresh as the last batch build.** The seen-item filter and recency features
+  come from the build's snapshot, so an item consumed since then can still be recommended.
+  This is online inference on batch features; fresh features need an event stream updating the
+  online store.
+- **Users unknown at training time get popular items,** even if they have history since: the
+  user tower has a per-user ID embedding. A history-only user tower would remove that.
+- **Nothing is logged yet about what was shown.** Without exposure logs there is no feedback
+  loop for the next model and no way to run [`AB_TEST_PLAN.md`](AB_TEST_PLAN.md).
+- **Not deployed.** The Terraform is validated but has never been applied, so cold-start time,
+  image size limits and real network latency on Cloud Run are untested.
 
 ## Next steps
 1. **Sequential user tower** (SASRec-style): test whether it absorbs the recency lift the

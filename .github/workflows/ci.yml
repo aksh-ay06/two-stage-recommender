@@ -50,7 +50,8 @@ jobs:
       - name: Smoke test the container
         run: |
           docker run -d --name api -p 8080:8080 recommender:ci
-          for i in $(seq 1 60); do curl -fsS localhost:8080/healthz && break; sleep 2; done
+          for i in $(seq 1 60); do curl -fsS localhost:8080/readyz && break; sleep 2; done
+          curl -fsS localhost:8080/healthz
           curl -fsS "localhost:8080/recommend/3?n=5" | tee response.json
           python -c "import json; r = json.load(open('response.json')); assert r['source'] == 'two-stage' and len(r['items']) == 5"
           curl -fsS localhost:8080/recommend/99999 | grep -q '"source":"popular"'

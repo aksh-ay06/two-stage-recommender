@@ -87,3 +87,141 @@ def test_concurrent_requests_do_not_share_feast_connections(rec):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda u: rec.recommend(u % N_USERS, n=5), range(200)))
     assert all(r.source == "two-stage" and len(r.items) == 5 for r in results)
+
+
+# ---------------------------------------------------------------------------- failure handling
+# Each test injects one fault and checks the service degrades to the popularity fallback with
+# the right reason, or refuses to start, instead of returning 500s or confident garbage.
+import json  # noqa: E402
+import shutil  # noqa: E402
+import sqlite3  # noqa: E402
+import time  # noqa: E402
+
+from serving import build_artifacts  # noqa: E402
+
+REAL_STORE = Recommender.store
+
+
+class _Wrapped:
+    """A Feast client whose online reads can fail, stall or return altered rows."""
+
+    def __init__(self, inner, mutate=None, fail=None, delay=0.0):
+        self.inner, self.mutate, self.fail, self.delay = inner, mutate, fail, delay
+
+    def get_online_features(self, features, entity_rows):
+        if self.delay:
+            time.sleep(self.delay)
+        if self.fail:
+            raise self.fail
+        resp = self.inner.get_online_features(features=features, entity_rows=entity_rows)
+        if self.mutate is None:
+            return resp
+        d = resp.to_dict()
+        self.mutate(d)
+        return type("Resp", (), {"to_dict": lambda _self: d})()
+
+
+def _inject(monkeypatch, **kw):
+    monkeypatch.setattr(Recommender, "store", property(lambda self: _Wrapped(REAL_STORE.fget(self), **kw)))
+
+
+def _copy(artifacts, tmp_path):
+    out = tmp_path / "artifacts"
+    shutil.copytree(artifacts, out)
+    return out
+
+
+def _wipe_online_store(artifacts):
+    con = sqlite3.connect(artifacts / "feature_repo" / "data" / "online_store.db")
+    for (table,) in list(con.execute("select name from sqlite_master where type='table'")):
+        con.execute(f"DELETE FROM {table}")
+    con.commit()
+    con.close()
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ({"fail": ConnectionError("redis down")}, "feature_store_error"),
+    ({"mutate": lambda d: d["history_items"][0].append(10**6)}, "invalid_features"),
+    ({"mutate": lambda d: d["u_genre"].__setitem__(0, [float("nan")] * len(d["u_genre"][0]))}, "invalid_features"),
+    ({"mutate": lambda d: d.__setitem__("u_mean", [None])}, "invalid_features"),
+    ({"mutate": lambda d: d.__setitem__("build_id", ["some-other-build"])}, "stale_features"),
+])
+def test_bad_feature_store_falls_back_with_reason(rec, monkeypatch, fault, reason):
+    _inject(monkeypatch, **fault)
+    r = rec.recommend(3, n=5)
+    assert (r.source, r.reason) == ("fallback", reason)
+    assert r.items.tolist() == rec.popular[:5].tolist()
+    ok, detail = rec.ready()
+    assert not ok and reason in detail
+
+
+def test_slow_feature_store_hits_the_deadline(artifacts):
+    rec = Recommender(artifacts, feature_timeout_ms=50, feature_pool=2)
+    rec.user_features = lambda u: time.sleep(1.0)
+    t = time.perf_counter()
+    r = rec.recommend(3, n=5)
+    assert (r.source, r.reason) == ("fallback", "feature_timeout")
+    assert time.perf_counter() - t < 0.5
+
+
+def test_ranking_error_falls_back(rec, monkeypatch):
+    def boom(*a, **k):
+        raise ValueError("bad model")
+    monkeypatch.setattr(rec.booster, "predict", boom)
+    r = rec.recommend(3, n=5)
+    assert (r.source, r.reason) == ("fallback", "ranking_error")
+
+
+def test_store_emptied_after_startup_is_a_fallback_not_cold_start(artifacts, tmp_path):
+    out = _copy(artifacts, tmp_path)
+    rec = Recommender(out, feature_pool=2)
+    _wipe_online_store(out)
+    r = rec.recommend(3, n=5)
+    assert (r.source, r.reason) == ("fallback", "missing_features")
+    assert rec.ready()[0] is False
+
+
+def test_refuses_to_start_on_an_empty_store(artifacts, tmp_path):
+    out = _copy(artifacts, tmp_path)
+    _wipe_online_store(out)
+    with pytest.raises(RuntimeError, match="materialized"):
+        Recommender(out, feature_pool=2)
+
+
+def test_refuses_to_start_when_features_come_from_another_build(artifacts, tmp_path):
+    out = _copy(artifacts, tmp_path)
+    meta = json.loads((out / "meta.json").read_text())
+    meta["build_id"] = "a-different-build"
+    (out / "meta.json").write_text(json.dumps(meta))
+    with pytest.raises(RuntimeError, match="build"):
+        Recommender(out, feature_pool=2)
+
+
+def test_api_degrades_and_reports_it(artifacts, monkeypatch):
+    monkeypatch.setenv("ARTIFACTS_DIR", str(artifacts))
+    from serving.app import app
+
+    with TestClient(app) as client:
+        assert client.get("/readyz").status_code == 200
+        _inject(monkeypatch, fail=ConnectionError("redis down"))
+        r = client.get("/recommend/3", params={"n": 5})
+        assert r.status_code == 200
+        assert (r.json()["source"], r.json()["fallback_reason"]) == ("fallback", "feature_store_error")
+        assert client.get("/readyz").status_code == 503
+        assert client.get("/healthz").status_code == 200  # liveness must not restart on a store outage
+        m = client.get("/metrics").text
+        assert 'recommend_fallbacks_total{reason="feature_store_error"}' in m
+        assert 'http_responses_total{route="readyz",status="5xx"}' in m
+
+
+def test_failed_build_leaves_previous_artifacts_intact(artifacts, tmp_path, monkeypatch):
+    out = _copy(artifacts, tmp_path)
+    before = (out / "meta.json").read_text()
+
+    def crash(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(build_artifacts, "feature_frames", crash)
+    with pytest.raises(OSError, match="disk full"):
+        build_artifacts.build_synthetic(out, N_USERS, N_ITEMS, seed=1)
+    assert (out / "meta.json").read_text() == before
+    assert [p.name for p in tmp_path.iterdir()] == ["artifacts"]

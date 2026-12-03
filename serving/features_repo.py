@@ -8,13 +8,18 @@
 The offline sources are Parquet files written by ``serving/build_artifacts.py``. Every
 value here is computed by the same batch code the ranker was trained with
 (``recsys.features.FeatureStore``), so training and serving cannot drift apart.
+
+Every row also carries ``build_id``, the id of the batch job that wrote it. The model files
+carry the same id in ``meta.json``, and the service refuses rows from any other build, so a
+feature store refreshed by a different build cannot silently pair new features with an old
+model.
 """
 from __future__ import annotations
 
 from datetime import timedelta
 
 from feast import Entity, FeatureView, Field, FileSource, ValueType
-from feast.types import Array, Float32, Float64, Int64
+from feast.types import Array, Float32, Float64, Int64, String
 
 N_RECENT = 5
 
@@ -44,6 +49,7 @@ def definitions() -> list:
             Field(name="u_genre", dtype=Array(Float32)),
             Field(name="recent_items", dtype=Array(Int64)),   # last N_RECENT items, oldest first, -1 = none
             Field(name="history_items", dtype=Array(Int64)),  # every seen item, oldest first
+            Field(name="build_id", dtype=String),
         ],
         source=user_src,
         online=True,
@@ -60,6 +66,7 @@ def definitions() -> list:
             Field(name="i_year", dtype=Float64),
             Field(name="i_vec", dtype=Array(Float32)),       # two-tower item embedding
             Field(name="i_genres", dtype=Array(Float32)),
+            Field(name="build_id", dtype=String),
         ],
         source=item_src,
         online=True,
@@ -69,6 +76,6 @@ def definitions() -> list:
 
 USER_FEATURES = [f"user_features:{n}" for n in (
     "u_cnt", "u_mean", "u_last_ts", "u_year", "u_logpop", "u_gender", "u_age",
-    "u_genre", "recent_items", "history_items")]
+    "u_genre", "recent_items", "history_items", "build_id")]
 ITEM_FEATURES = [f"item_features:{n}" for n in (
-    "i_log_pop", "i_log_pop_recent", "i_mean", "i_first_ts", "i_year", "i_vec", "i_genres")]
+    "i_log_pop", "i_log_pop_recent", "i_mean", "i_first_ts", "i_year", "i_vec", "i_genres", "build_id")]
