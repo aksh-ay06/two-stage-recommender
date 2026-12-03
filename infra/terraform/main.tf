@@ -62,9 +62,12 @@ resource "google_cloud_run_v2_service" "api" {
         name  = "WORKERS"
         value = "2"
       }
+      # Startup waits for /readyz: the model is loaded AND the online store answers, in time,
+      # with rows from this image's build. Liveness stays on /healthz, which does not touch the
+      # store, so a store outage degrades to the popularity fallback instead of restart loops.
       startup_probe {
         http_get {
-          path = "/healthz"
+          path = "/readyz"
         }
         initial_delay_seconds = 5
         period_seconds        = 5

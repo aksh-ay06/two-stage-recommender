@@ -8,13 +8,16 @@ Outputs in ``--out``:
     ease_B.npy                    EASE item-item weights (float32)
     ranker.txt                    LightGBM LambdaRank model from the selected offline run
     items.parquet, users.parquet  display data and id maps
-    meta.json                     run name, candidate settings, snapshot time
+    meta.json                     run name, build id, candidate settings, snapshot time
     feature_repo/                 Feast repo: feature_store.yaml, Parquet sources, registry
                                   and a materialized SQLite online store
 
 The served model is the one evaluated offline: two-tower, EASE and features fit on the
 TEST-stage history (``train_val``), with the ranker chosen on validation. Retraining on
 the full log for production is the same job with a different history frame.
+
+The build is atomic: everything is written to a sibling temp directory, ``meta.json`` last,
+and only then swapped into ``--out``. A crashed build leaves the previous artifacts intact.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ import argparse
 import json
 import shutil
 import time
+import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -71,7 +75,7 @@ def load_booster(path: Path) -> lgb.Booster:
     return lgb.Booster(model_str=path.read_text(encoding="utf-8"))
 
 
-def feature_frames(ds: Dataset, hist_df: pd.DataFrame, V: np.ndarray, snapshot: datetime):
+def feature_frames(ds: Dataset, hist_df: pd.DataFrame, V: np.ndarray, snapshot: datetime, build_id: str):
     """Per-user and per-item rows for Feast, taken straight from the training-time FeatureStore."""
     fs = FeatureStore(ds, hist_df, V, n_recent=N_RECENT)
     history = hist_df.groupby("user").item.apply(lambda s: s.to_numpy(np.int64).tolist())
@@ -102,6 +106,7 @@ def feature_frames(ds: Dataset, hist_df: pd.DataFrame, V: np.ndarray, snapshot: 
     })
     for df in (user_df, item_df):
         df["event_timestamp"] = snapshot
+        df["build_id"] = build_id
     return user_df, item_df
 
 
@@ -119,6 +124,15 @@ def write_feature_repo(repo: Path, user_df: pd.DataFrame, item_df: pd.DataFrame,
     store = FeastStore(repo_path=str(repo))
     store.apply(definitions())
     materialize(store, snapshot)
+    close_online_store(store)
+
+
+def close_online_store(store) -> None:
+    """Release the SQLite file so the build directory can be renamed (Windows locks open files)."""
+    conn = getattr(store._get_provider().online_store, "_conn", None)
+    if conn is not None:
+        conn.close()
+        store._get_provider().online_store._conn = None
 
 
 def materialize(store, snapshot: datetime) -> None:
@@ -128,8 +142,32 @@ def materialize(store, snapshot: datetime) -> None:
 def build(ds: Dataset, hist_df: pd.DataFrame, model: TwoTower, cfg: TwoTowerConfig, booster: lgb.Booster,
           ease_lambda: float, multi_source: bool, candidates: int, out: Path, run: str,
           titles: pd.Series | None = None) -> dict:
+    """Write a complete artifact set to a temp directory, then swap it into ``out``."""
+    out = Path(out)
+    tmp = out.with_name(f"{out.name}.tmp-{uuid.uuid4().hex[:8]}")
+    try:
+        meta = _write(ds, hist_df, model, cfg, booster, ease_lambda, multi_source, candidates, tmp, run, titles)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    _swap(tmp, out)
+    return meta
+
+
+def _swap(new: Path, out: Path) -> None:
+    """Replace ``out`` with ``new``. Directory renames are atomic on one filesystem; the only
+    window without a complete ``out`` is between the two renames, and ``out.old-*`` still
+    holds the previous build if the process dies there."""
+    old = out.with_name(f"{out.name}.old-{uuid.uuid4().hex[:8]}")
+    if out.exists():
+        out.rename(old)
+    new.rename(out)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def _write(ds, hist_df, model, cfg, booster, ease_lambda, multi_source, candidates, out: Path, run, titles) -> dict:
     t0 = time.time()
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True)
     model.eval()
     hidx = HistoryIndex(hist_df, model.pad, cfg.hist_len)
     _, V = embed_all(model, hidx, ds.n_users, ds.n_items)
@@ -147,16 +185,18 @@ def build(ds: Dataset, hist_df: pd.DataFrame, model: TwoTower, cfg: TwoTowerConf
     ds.items.reset_index(names="item_id").to_parquet(out / "item_attrs.parquet", index=False)
 
     snapshot = datetime.fromtimestamp(int(hist_df.ts.max()), tz=UTC)
-    user_df, item_df = feature_frames(ds, hist_df, V, snapshot)
+    build_id = f"{run}-{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:6]}"
+    user_df, item_df = feature_frames(ds, hist_df, V, snapshot, build_id)
     write_feature_repo(out / "feature_repo", user_df, item_df, snapshot)
 
     pop = np.bincount(hist_df.item.to_numpy(), minlength=ds.n_items)
     meta = {
-        "run": run, "multi_source": multi_source, "candidates_per_source": candidates,
+        "run": run, "build_id": build_id, "multi_source": multi_source, "candidates_per_source": candidates,
         "n_users": ds.n_users, "n_items": ds.n_items, "snapshot": snapshot.isoformat(),
         "popular_items": np.argsort(-pop)[:500].tolist(),  # cold-start fallback
         "build_sec": round(time.time() - t0, 1),
     }
+    # Written last: a directory without meta.json is not a complete build.
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
     return meta
 
