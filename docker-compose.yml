@@ -1,0 +1,30 @@
+# Local production-style setup: the same image, with Redis as the Feast online store.
+#   make artifacts && docker compose up --build
+services:
+  redis:
+    image: redis:7.4-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 15
+
+  # One-shot batch job: load the Parquet feature snapshot into Redis.
+  materialize:
+    build: .
+    depends_on:
+      redis: {condition: service_healthy}
+    environment:
+      REDIS_URL: redis:6379
+      FEAST_YAML: feature_store.redis.yaml
+    command: ["python", "-m", "serving.materialize"]
+
+  api:
+    build: .
+    depends_on:
+      materialize: {condition: service_completed_successfully}
+    environment:
+      REDIS_URL: redis:6379
+      FEAST_YAML: feature_store.redis.yaml
+      WORKERS: "2"
+    ports: ["8080:8080"]

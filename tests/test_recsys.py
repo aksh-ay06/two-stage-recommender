@@ -189,6 +189,7 @@ def test_pair_lookup_hits_and_defaults():
 
 def test_hm_label_and_fill():
     import pandas as pd
+
     from recsys.hm_features import fill, label
     cand = pd.DataFrame({"user": [0, 0, 2, 2], "item": [5, 6, 5, 9]})
     np.testing.assert_array_equal(label(cand, np.array([0, 2]), [{6}, {5, 1}], n_items=10), [0, 1, 1, 0])

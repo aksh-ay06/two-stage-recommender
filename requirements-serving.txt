@@ -1,0 +1,10 @@
+# Runtime dependencies of the API image (torch comes from the CPU wheel index; see Dockerfile).
+numpy==2.5.5
+pandas==2.3.3
+scikit-learn==1.9.1
+lightgbm==4.7.0
+pyarrow==26.0.1
+feast[redis]==0.68.0
+fastapi==0.165.1
+uvicorn[standard]==0.55.0
+prometheus-client==0.24.1

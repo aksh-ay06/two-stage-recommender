@@ -1,5 +1,7 @@
 # Two-Stage Recommender: Two-Tower + EASE Retrieval, GBM Reranking
 
+[![CI](https://github.com/aksh-ay06/two-stage-recommender/actions/workflows/ci.yml/badge.svg)](https://github.com/aksh-ay06/two-stage-recommender/actions/workflows/ci.yml)
+
 An end-to-end recommender on **MovieLens-1M** (1M ratings, 6,040 users, 3,706 movies),
 repeated on **H&M** (31.8M purchases, 1.37M customers, 105k articles; see
 [below](#hm-105k-articles-real-purchases)):
@@ -12,8 +14,10 @@ repeated on **H&M** (31.8M purchases, 1.37M customers, 105k articles; see
    baselines, on 3 protocols, with 3 seeds and paired-bootstrap confidence intervals. Every
    modelling decision is made on validation, never on test, including the choice of
    candidate pool.
-4. **Serving:** per-request latency is measured, and FAISS HNSW is benchmarked against
-   brute force up to 1M items.
+4. **Serving:** a FastAPI service with a Feast online feature store, containerized and load
+   tested. Served on all 6,040 test users it reproduces the offline NDCG@10 exactly (0.1608);
+   p50 9 ms, p99 18 ms per request over HTTP. FAISS HNSW is benchmarked against brute force up
+   to 1M items. See [Serving](#serving).
 5. **Online plan:** an A/B test design in [`AB_TEST_PLAN.md`](AB_TEST_PLAN.md).
 
 ## Headline results (test set; details in [`RESULTS.md`](RESULTS.md))
@@ -124,12 +128,87 @@ retrieve the item gets rank 200.
 EASE (closed form). The tuning grids are wide enough that every chosen value is inside the
 grid, not at its edge.
 
+## Serving
+
+```text
+                    offline batch job (serving/build_artifacts.py)
+   history ──► two-tower item vectors, EASE B, user/item stats ──► Parquet ──► Feast ──► online store
+                                                                                          (SQLite in the image,
+                                                                                           Redis in docker compose)
+   request ──► FastAPI /recommend/{user_id}
+                 1. user features         Feast online read (one row)
+                 2. user tower            PyTorch, last 30 items
+                 3. retrieval             two-tower top-200 ∪ EASE top-200, seen items masked
+                 4. pair features         the training-time FeatureStore.transform, unchanged
+                 5. rank                  LightGBM LambdaRank → top n
+               unknown user ──► popularity fallback
+```
+
+**No training/serving skew, by construction and by test.** Feature values are computed once, by
+the same `FeatureStore` code the ranker was trained on, and written to Feast. Online, the
+service rebuilds a one-user view of those features and calls the same `transform`. A unit test
+checks every pair feature is bit-identical to the offline path, and a full replay of the test
+set through the service gives exactly the offline metrics:
+
+| Seed 44, 6,040 test users | NDCG@10 | Recall@10 | NDCG@20 | Recall@20 |
+|---|---|---|---|---|
+| Offline pipeline (`results.json`) | 0.1608 | 0.1838 | 0.2020 | 0.2802 |
+| Served path (`serving/evaluate_served.py`) | 0.1608 | 0.1838 | 0.2020 | 0.2802 |
+
+**Load test** (Locust, closed loop, 2% unknown users; `uvicorn --workers 2` and the load
+generator on the same 4-core laptop, so these numbers are a floor):
+
+| Concurrency | Requests/s | p50 (ms) | p95 (ms) | p99 (ms) | Failures |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 95 | 9 | 14 | 18 | 0 |
+| 4 | 161 | 23 | 31 | 37 | 0 |
+| 16 | 102 | 100 | 130 | 170 | 0 |
+| 32 | 146 | 180 | 330 | 470 | 0 |
+
+Two workers saturate at about four requests in flight. Past that, throughput stays flat and
+latency grows with queue length, so the Cloud Run config caps concurrency at 4 per instance and
+scales out instead. The first load test also found a real bug: Feast's SQLite online store keeps
+one connection per client, and FastAPI runs sync endpoints on a thread pool, so concurrent
+requests failed with `sqlite3.InterfaceError`. The service now keeps one Feast client per thread,
+and `test_concurrent_requests_do_not_share_feast_connections` fails without that fix.
+
+**What's where**
+- `serving/build_artifacts.py`: offline batch job; `--synthetic` builds a tiny model with the
+  same layout for tests and CI.
+- `serving/features_repo.py`: Feast entities and feature views.
+- `serving/recommender.py`, `serving/app.py`: online path and HTTP API (`/recommend`,
+  `/healthz`, Prometheus `/metrics` with per-stage latency histograms).
+- `Dockerfile`, `docker-compose.yml`: API image; compose adds Redis as the online store and a
+  one-shot materialize job.
+- `.github/workflows/ci.yml`: lint and tests, then builds the image with synthetic artifacts
+  and smoke-tests the running container.
+- `infra/terraform/`: Cloud Run service, Artifact Registry and runtime service account
+  (scale to zero). Written and validated, not applied.
+
+```bash
+make install                                   # CPU torch + runtime and dev dependencies
+python run_pipeline.py --seed 44               # trains and caches the two-tower weights the service uses
+make artifacts                                 # offline batch job -> artifacts/
+make eval                                      # replay the test set through the served path
+make serve                                     # http://localhost:8000/recommend/0?n=10
+make loadtest                                  # results/load_test.{json,md}
+docker compose up --build                      # same API, Redis online store, on :8080
+```
+
+Deploying to Cloud Run (needs a GCP project; this has not been run):
+```bash
+cd infra/terraform && cp terraform.tfvars.example terraform.tfvars    # set project_id
+terraform init && terraform apply -target=google_artifact_registry_repository.images
+docker build -t $(terraform output -raw image) ../.. && docker push $(terraform output -raw image)
+terraform apply
+```
+
 ## Run it
 ```bash
 python -m venv .venv
 .venv/Scripts/pip install -r requirements.txt   # .venv/bin on macOS/Linux; torch CPU wheel: --index-url https://download.pytorch.org/whl/cpu
 
-.venv/Scripts/python -m pytest tests                          # 17 unit tests, about 4 s
+.venv/Scripts/python -m pytest tests                          # 22 tests (5 for serving), about 1 min
 .venv/Scripts/python run_pipeline.py                          # leave-last-5, seed 42 (about 15-20 min on CPU)
 .venv/Scripts/python run_pipeline.py --seed 43                # more seeds
 .venv/Scripts/python run_pipeline.py --protocol global        # global time split
@@ -173,7 +252,11 @@ recsys/hm_features.py   H&M candidate sources (two-tower, EASE, re-buy, popular)
 run_pipeline.py         end-to-end experiment (MovieLens)
 run_hm.py               end-to-end experiment (H&M)
 scripts/                serving benchmark, report and figures
-tests/                  unit tests (metrics, split leakage, history gathering, baselines, features, candidate merge, reranking)
+serving/                offline artifact build, Feast feature repo, online recommender, FastAPI app
+loadtest/               Locust load test and runner
+infra/terraform/        Cloud Run deployment (not applied)
+tests/                  unit tests (metrics, split leakage, history gathering, baselines, features, candidate merge,
+                        reranking) and serving tests (feature parity, API, concurrency)
 RESULTS.md              full results, ablations, caveats
 AB_TEST_PLAN.md         online experiment design
 ```

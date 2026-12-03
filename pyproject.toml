@@ -1,0 +1,20 @@
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["artifacts", "artifacts-test", "data", "cache", "results"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E731"]
+
+[tool.ruff.lint.per-file-ignores]
+# Research code from before the serving work: held to pyflakes and import order only.
+"recsys/*" = ["E501", "E741", "B", "UP"]
+"run_*.py" = ["E501", "E741", "E402", "B", "UP"]
+"scripts/*" = ["E501", "E741", "E402", "B", "UP"]
+"tests/test_recsys.py" = ["E501", "E741", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]  # import recsys/ and serving/ from the repo root under plain `pytest`
+filterwarnings = ["ignore::DeprecationWarning"]
