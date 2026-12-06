@@ -4,7 +4,7 @@
 
 A retrieve-then-rank recommender. A PyTorch two-tower model and a closed-form EASE model each retrieve 200 items per user, and a LightGBM LambdaRank model reranks the union (about 310 items) using 38 features. I evaluated it on MovieLens-1M (1M ratings, 6,040 users, 3,706 movies) against tuned baselines, and then repeated it on the H&M Kaggle data (31.8M purchases, 1.37M customers, 105k articles).
 
-The MovieLens model is also served as a FastAPI service backed by a Feast feature store. The H&M model is offline only. A write-up is on [my site](https://akshayxcode.com/projects/two-stage-recommender), and the full results are in [`RESULTS.md`](RESULTS.md).
+The MovieLens model is also served as a FastAPI service backed by a Feast feature store. The H&M model is offline only. A write-up is on [my site](https://akshayxcode.com/projects/two-stage-recommender), the full results are in [`RESULTS.md`](RESULTS.md), and the design decisions, dead ends and how the project was built are in [`DESIGN.md`](DESIGN.md).
 
 ## Results on MovieLens-1M
 
@@ -184,6 +184,7 @@ loadtest/               Locust load test
 infra/terraform/        Cloud Run deployment (not applied)
 tests/                  model tests and serving tests (feature parity, API, concurrency, faults)
 RESULTS.md              full results, ablations, caveats
+DESIGN.md               design decisions, decision log, how it was built
 AB_TEST_PLAN.md         online experiment design
 ```
 
