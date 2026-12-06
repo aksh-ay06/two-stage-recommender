@@ -402,6 +402,42 @@ What this shows:
 - **29% of test-week buyers aren't scored**, because they have no purchase in the 12-week
   window. They are cold-start users for every system here.
 
+## 8. Coverage, popularity and diversity (MovieLens, leave-last-5, seed 44)
+
+Accuracy metrics don't say *what* gets recommended. These numbers do, for the top 10 of every test
+user (6,040 users, 3,706 items), from `scripts/beyond_accuracy.py`. "Held-out items" is what users
+actually watched next, as a reference. Popularity is counted on train+val.
+
+| System | Coverage | Gini | From top-10% items | Popularity percentile | Novelty (bits) | Genre diversity |
+|---|---|---|---|---|---|---|
+| Popularity | 5.2% | 0.993 | 100% | 99.7 | 1.30 | 0.750 |
+| Item-kNN | 23.3% | 0.958 | 95.3% | 97.3 | 1.95 | 0.722 |
+| EASE | 31.7% | 0.919 | 87.1% | 95.5 | 2.21 | 0.739 |
+| Two-tower | 51.0% | 0.824 | 62.9% | 89.5 | 2.84 | 0.625 |
+| GBM on two-tower candidates | 47.5% | 0.863 | 68.6% | 90.9 | 2.68 | 0.636 |
+| **Two-stage (selected)** | **47.8%** | **0.846** | **65.3%** | **90.2** | **2.76** | **0.658** |
+| Held-out items | 79.2% | 0.660 | 42.3% | 80.1 | 3.61 | 0.683 |
+
+Coverage is the share of the catalog shown to at least one user. Gini is over exposure counts
+(1 = all exposure on one item). Novelty is the mean of −log2(share of users who rated the item).
+Genre diversity is the mean pairwise Jaccard distance between the genre sets in a list.
+
+- **The ranker doesn't amplify popularity much.** Against the two-tower order, the two-stage list
+  draws slightly more from the head (65.3% vs 62.9%) and covers slightly less of the catalog (47.8% vs
+  51.0%), while NDCG@10 rises 40%. Most of the accuracy gain isn't bought with popularity.
+- **It is much less popularity-skewed than the strong baselines.** EASE takes 87% of its
+  recommendations from the top 10% of items and covers 32% of the catalog; the two-stage system
+  covers 48%. Adding EASE's candidates and features did not pull the lists towards EASE's head.
+- **Every system is more popular than what users actually watch.** 42% of held-out items are from
+  the top 10%, and they cover 79% of the catalog. The two-stage lists are 1.5x as head-heavy. A
+  re-ranking pass or a popularity penalty would be the place to close that gap, traded against NDCG.
+- **Genre diversity sits between the two sources.** The two-tower lists are the least diverse (0.625);
+  the two-stage lists are a bit more diverse (0.658), and still below the held-out items (0.683).
+
+One seed and one protocol. The run was repeated to save per-user lists; its test NDCG@10 for the
+selected ranker is 0.1603, against 0.1608 in `results/runs/last_k_minr1_seed44` (the validation-stage
+two-tower was retrained). Table: `results/beyond_accuracy_last_k_seed44.csv`.
+
 ## Caveats
 
 - **Seeds.** Only the leave-last-5 protocol has 3 seeds; global and ratings ≥ 4 have one

@@ -28,6 +28,7 @@ Some observations:
 - On the global split the single-source version lost to EASE by 10.7%. Adding EASE scores as ranker features did not fix that; adding EASE candidates did.
 - Under leave-last-5, EASE helps more as a feature (+12% on the same candidates) than as a source (another +3%).
 - Recency features are the most useful group. Removing them costs 17%, but ranking by recency alone is 23% worse than the two-tower order.
+- The reranker raises NDCG@10 by 40% over the two-tower order without making the lists much more popular: 65% of recommended items come from the top 10% most popular, against 63% for the two-tower and 87% for EASE ([`RESULTS.md` §8](RESULTS.md#8-coverage-popularity-and-diversity-movielens-leave-last-5-seed-44)).
 - A request takes 8 ms at p50 and 17 ms at p99 on one CPU thread, and the GBM is about 75% of that. Brute-force retrieval is fine up to about 50k items. At 1M items, FAISS HNSW is 5× faster at 97.6% recall.
 
 ## H&M
@@ -178,7 +179,7 @@ recsys/metrics.py       Recall@K, NDCG@K, paired bootstrap
 recsys/hm_*.py          H&M data, towers, candidate sources and features
 run_pipeline.py         MovieLens experiment
 run_hm.py               H&M experiment
-scripts/                serving benchmark, report and figures
+scripts/                serving benchmark, report, figures, beyond-accuracy metrics
 serving/                artifact build, Feast repo, online recommender, FastAPI app
 loadtest/               Locust load test
 infra/terraform/        Cloud Run deployment (not applied)
